@@ -243,9 +243,14 @@ class LifecycleTransport(httpx.BaseTransport):
 _ORIGINAL_INITS: dict[type, Callable] = {}
 
 
-def install(service: str | None = None, manifest_path: str = DEFAULT_MANIFEST, force: bool = False) -> None:
+def install(service: str | None = None, manifest_path: str = DEFAULT_MANIFEST, force: bool = False,
+            report: Callable[[str], None] | None = None) -> None:
     """Make Option A the default for every ``httpx`` client created without an
     explicit ``transport`` (or ``mounts``). Idempotent; call once at startup.
+
+    With ``service`` set, the service also reports its own real inbound requests
+    (ETDI BEH-12.06 step 1): every Starlette/FastAPI app gets ``ActivityMiddleware``
+    (``activity_middleware.py``). ``report`` replaces the HTTP report (tests).
 
     No-op under pytest (``pytest`` imported) or with ``PLATFORM_LIFECYCLE_DISABLED=1``
     unless ``force=True``: a service's test suite must never make the daemon start
@@ -275,10 +280,18 @@ def install(service: str | None = None, manifest_path: str = DEFAULT_MANIFEST, f
         port_map=port_map, self_service=service, probe_paths=probe_paths))
     wrap(httpx.Client, lambda: LifecycleTransport(
         port_map=port_map, self_service=service, probe_paths=probe_paths))
+    if service:
+        from platform_lifecycle.activity_middleware import install_server_side
+
+        with open(manifest_path, "rb") as f:
+            install_server_side(service, tomllib.load(f).get("services", {}), report=report)
 
 
 def uninstall() -> None:
     """Restore the original ``httpx`` constructors (tests)."""
+    from platform_lifecycle.activity_middleware import uninstall_server_side
+
+    uninstall_server_side()
     for cls, original in _ORIGINAL_INITS.items():
         cls.__init__ = original
     _ORIGINAL_INITS.clear()
