@@ -196,3 +196,91 @@ async def test_install_without_force_under_pytest_wires_nothing(manifest) -> Non
         assert posted == []
     finally:
         uninstall()
+
+
+# ── 2026-11-30: the middleware never wrapped a FastAPI app ──────────────────────────────────────────────────────────
+# FastAPI defines its own build_middleware_stack (it does not call Starlette's), so patching only
+# Starlette.build_middleware_stack left every FastAPI service — COS, audit-service, CMS, ai-agents, llm-gateway, amve,
+# all on FastAPI 0.141.1 — without ActivityMiddleware: none self-reported, and HWC stopped COS 400 s into a request
+# (23:11:19Z, book 151 of COS step 6).
+
+
+def _fastapi_app():
+    from fastapi import FastAPI
+
+    app = FastAPI()
+
+    @app.get("/health")
+    @app.get("/ready")
+    async def probe():
+        return {"ok": True}
+
+    @app.post("/api/v1/x")
+    async def work():
+        return {"ok": True}
+
+    return app
+
+
+def _wait_for(posted: list, n: int) -> None:
+    deadline = time.time() + 2
+    while len(posted) < n and time.time() < deadline:
+        time.sleep(0.01)
+
+
+async def test_install_wires_the_middleware_into_a_fastapi_app(manifest) -> None:
+    posted: list[str] = []
+    try:
+        install(service="code-orchestrator", manifest_path=manifest, force=True, report=posted.append)
+        async with _client(_fastapi_app()) as c:
+            await c.get("/health")
+            await c.get("/ready")
+            await c.post("/api/v1/x")
+        _wait_for(posted, 1)
+        assert posted == ["code-orchestrator"]
+    finally:
+        uninstall()
+    async with _client(_fastapi_app()) as c:                              # uninstall restores plain FastAPI apps
+        await c.post("/api/v1/x")
+    time.sleep(0.05)
+    assert posted == ["code-orchestrator"]
+
+
+async def test_install_wires_a_fastapi_app_built_before_install(manifest) -> None:
+    posted: list[str] = []
+    app = _fastapi_app()                                                  # services build their app at import time
+    try:
+        install(service="code-orchestrator", manifest_path=manifest, force=True, report=posted.append)
+        async with _client(app) as c:                                     # the stack is built on the first request
+            await c.post("/api/v1/x")
+        _wait_for(posted, 1)
+        assert posted == ["code-orchestrator"]
+    finally:
+        uninstall()
+
+
+def test_a_long_request_reports_its_finish() -> None:
+    """Design: "open request finished — idle clock restarts now". A request open longer than the report interval has
+    its last report up to an interval before it ends; its finish is reported too (throttled like every report), so the
+    daemon's idle clock counts from the end of the work, not from its last in-flight report."""
+    clock, posted = Clock(), []
+    reporter = ActivityReporter("code-orchestrator", post=posted.append, clock=clock, max_request_secs=600.0, start=False)
+    token = reporter.request_started()
+    reporter.drain()
+    for _ in range(3):                                                   # open 90 s: reports at +30, +60, +90
+        clock.now += 30.0
+        reporter.tick()
+        reporter.drain()
+    assert len(posted) == 4
+    clock.now += 10.0
+    reporter.request_finished(token)                                     # finishes at +100, 10 s after the last report
+    reporter.drain()
+    clock.now += 20.0                                                    # the interval since +90 has passed
+    reporter.tick()
+    reporter.drain()
+    assert len(posted) == 5, "the finish of a long request is reported"
+    for _ in range(3):
+        clock.now += 30.0
+        reporter.tick()
+        reporter.drain()
+    assert len(posted) == 5, "once: nothing is open after it"
