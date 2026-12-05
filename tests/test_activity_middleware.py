@@ -50,8 +50,13 @@ def _app(gate: threading.Event | None = None) -> Starlette:
                      + [Route("/slow", slow)])
 
 
-def _client(asgi) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), base_url="http://cos")
+MANAGED = "http://127.0.0.1:8083"                     # the manifest fixture's code-orchestrator port
+SCRATCH = "http://127.0.0.1:8183"                     # a scratch instance of the same service on another port
+
+
+def _client(asgi, base_url: str = MANAGED) -> httpx.AsyncClient:
+    """The ASGI scope's ``server`` is (host, port) of the URL, as uvicorn's is the bound socket's (host, port)."""
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), base_url=base_url)
 
 
 async def test_probe_paths_post_no_activity_and_a_real_request_posts_one() -> None:
@@ -284,3 +289,92 @@ def test_a_long_request_reports_its_finish() -> None:
         reporter.tick()
         reporter.drain()
     assert len(posted) == 5, "once: nothing is open after it"
+
+
+# ── 2026-12-05: a scratch instance woke the idled-out managed instance (BEH-12.06 step 8, WBS .2350, AC-.525) ─────────
+# Design (v0.453): "a self-report identifies the instance actually serving — a service process bound to a port other
+# than its manifest port (a scratch instance) never drives the managed instance's tier: either it does not report, or
+# its report carries its bound port plus the shim ignores a port that is not the manifest's". Found: a scratch COS on a
+# non-manifest port posted /activity/code-orchestrator?source=self, and the shim took the idled-out manifest COS from
+# Cold to Hot ("request-activity", 2026-12-05 21:06:45.658Z) with no request to it.
+# AC-.525: "a scratch instance of a service on a non-manifest port serving real requests leaves the idled-out managed
+# instance Cold; the managed instance's own requests still keep it Hot".
+
+
+@pytest.mark.parametrize("make_app", [_app, _fastapi_app], ids=["starlette", "fastapi"])
+async def test_a_scratch_instance_on_a_non_manifest_port_reports_nothing(manifest, make_app) -> None:
+    posted: list[str] = []
+    try:
+        install(service="code-orchestrator", manifest_path=manifest, force=True, report=posted.append)
+        async with _client(make_app(), SCRATCH) as c:                     # bound to :8183, manifest port is 8083
+            for _ in range(3):
+                assert (await c.post("/api/v1/x")).status_code == 200    # still served
+        time.sleep(0.2)
+        assert posted == [], "a scratch instance must not report activity for the managed instance"
+    finally:
+        uninstall()
+
+
+@pytest.mark.parametrize("make_app", [_app, _fastapi_app], ids=["starlette", "fastapi"])
+async def test_the_managed_instance_on_its_manifest_port_still_reports(manifest, make_app) -> None:
+    posted: list[str] = []
+    try:
+        install(service="code-orchestrator", manifest_path=manifest, force=True, report=posted.append)
+        async with _client(make_app(), MANAGED) as c:
+            await c.post("/api/v1/x")
+        _wait_for(posted, 1)
+        assert posted == ["code-orchestrator"]
+    finally:
+        uninstall()
+
+
+def _serve(app, sock):
+    """A real uvicorn server on an already-bound socket, in its own thread; returns (server, thread)."""
+    import asyncio
+
+    import uvicorn
+
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
+    thread = threading.Thread(target=lambda: asyncio.run(server.serve(sockets=[sock])), daemon=True)
+    thread.start()
+    deadline = time.time() + 5
+    while not server.started and time.time() < deadline:
+        time.sleep(0.01)
+    assert server.started
+    return server, thread
+
+
+def test_over_real_sockets_only_the_instance_bound_to_the_manifest_port_reports(tmp_path) -> None:
+    """The same app served by uvicorn on two loopback sockets: the one whose bound port is the manifest's reports, the
+    other (the scratch instance) does not. No daemon: the report goes to a stand-in."""
+    import socket
+
+    socks = []
+    for _ in range(2):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", 0))
+        socks.append(s)
+    managed_port, scratch_port = (s.getsockname()[1] for s in socks)
+    path = tmp_path / "services.toml"
+    path.write_text(f'[services.code-orchestrator]\nport = {managed_port}\nready_path = "/ready"\n')
+    posted: list[str] = []
+    servers = []
+    try:
+        install(service="code-orchestrator", manifest_path=str(path), force=True, report=posted.append)
+        servers = [_serve(_fastapi_app(), s) for s in socks]
+        with httpx.Client(transport=httpx.HTTPTransport(), timeout=5) as c:
+            for _ in range(3):
+                assert c.post(f"http://127.0.0.1:{scratch_port}/api/v1/x").status_code == 200
+            time.sleep(0.2)
+            assert posted == [], "the scratch instance's requests must not report"
+            assert c.post(f"http://127.0.0.1:{managed_port}/api/v1/x").status_code == 200
+        _wait_for(posted, 1)
+        assert posted == ["code-orchestrator"]
+    finally:
+        uninstall()
+        for server, thread in servers:
+            server.should_exit = True
+            thread.join(5)
+        for s in socks:
+            s.close()
