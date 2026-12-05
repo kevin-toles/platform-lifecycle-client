@@ -12,7 +12,10 @@ Here the service itself says it is in use:
 * while a request stays open and is younger than ``max_request_secs`` the reporter keeps reporting every ``interval``;
   past that it is treated as stuck and reported no more;
 * reports are ``POST {PLATFORM_LIFECYCLE_URL}/activity/{service}?source=self``; ``source=self`` tells the shim this
-  service self-reports, so it drops its lsof open-connection rule for it (BEH-12.06 step 2).
+  service self-reports, so it drops its lsof open-connection rule for it (BEH-12.06 step 2);
+* only the instance bound to the service's manifest ``port`` reports (BEH-12.06 step 8, v0.453): the report names the
+  service, not the process, so a scratch instance on another port that reported woke the idled-out managed instance
+  (2026-12-05 21:06:45Z). The bound port is the ASGI scope's ``server`` port (uvicorn: the listening socket's).
 """
 from __future__ import annotations
 
@@ -140,13 +143,21 @@ class ActivityReporter:
 
 
 class ActivityMiddleware:
-    """Pure ASGI: an HTTP request outside ``probe_paths`` is reported as activity while it runs."""
+    """Pure ASGI: an HTTP request outside ``probe_paths`` is reported as activity while it runs. With ``port`` set
+    (the manifest port), a request served on any other bound port is not reported: that process is not the managed
+    instance."""
 
-    def __init__(self, app, reporter: ActivityReporter, probe_paths: frozenset[str]) -> None:
-        self.app, self.reporter, self.probe_paths = app, reporter, probe_paths
+    def __init__(self, app, reporter: ActivityReporter, probe_paths: frozenset[str], port: int | None = None) -> None:
+        self.app, self.reporter, self.probe_paths, self.port = app, reporter, probe_paths, port
+
+    def _other_instance(self, scope) -> bool:
+        if self.port is None:
+            return False
+        server = scope.get("server")
+        return not server or server[1] != self.port
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope.get("path") in self.probe_paths:
+        if scope["type"] != "http" or scope.get("path") in self.probe_paths or self._other_instance(scope):
             await self.app(scope, receive, send)
             return
         token = self.reporter.request_started()
@@ -193,11 +204,12 @@ def install_server_side(service: str, manifest_services: dict, report: Callable[
     probes = frozenset(p for p in (cfg.get("health_path", "/health"), cfg.get("ready_path"), METRICS_PATH) if p)
     reporter = ActivityReporter(service, post=report,
                                 max_request_secs=float(cfg.get("max_request_secs", DEFAULT_MAX_REQUEST_SECS)))
+    port = int(cfg["port"]) if "port" in cfg else None
     originals = {cls: cls.__dict__["build_middleware_stack"] for cls in _app_classes(Starlette)}
 
     def wrap(original):
         def build_middleware_stack(self):
-            return ActivityMiddleware(original(self), reporter, probes)
+            return ActivityMiddleware(original(self), reporter, probes, port)
         return build_middleware_stack
 
     for cls, original in originals.items():
