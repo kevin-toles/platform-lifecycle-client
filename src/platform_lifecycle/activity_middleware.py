@@ -12,7 +12,10 @@ Here the service itself says it is in use:
 * while a request stays open and is younger than ``max_request_secs`` the reporter keeps reporting every ``interval``;
   past that it is treated as stuck and reported no more;
 * reports are ``POST {PLATFORM_LIFECYCLE_URL}/activity/{service}?source=self``; ``source=self`` tells the shim this
-  service self-reports, so it drops its lsof open-connection rule for it (BEH-12.06 step 2).
+  service self-reports, so it drops its lsof open-connection rule for it (BEH-12.06 step 2);
+* only the instance bound to the service's manifest ``port`` reports (BEH-12.06 step 8, v0.453): the report names the
+  service, not the process, so a scratch instance on another port that reported woke the idled-out managed instance
+  (2026-12-05 21:06:45Z). The bound port is the ASGI scope's ``server`` port (uvicorn: the listening socket's).
 """
 from __future__ import annotations
 
@@ -52,6 +55,7 @@ class ActivityReporter:
         self._lock = threading.Lock()
         self._last_offer = -float("inf")
         self._open: dict[int, float] = {}
+        self._finish_pending = False                # a long request ended and its finish is not reported yet
         self._ids = itertools.count()
         self.dropped = 0
         if start:
@@ -69,16 +73,32 @@ class ActivityReporter:
         return token
 
     def request_finished(self, token: int) -> None:
+        """A request open longer than one interval also reports its finish ("open request finished — idle clock
+        restarts now"): its last in-flight report may be up to an interval old. Throttled like every report; a short
+        request is already covered by the report at its start, and a stuck one (past max_request_secs) is not reported."""
+        now = self._clock()
         with self._lock:
-            self._open.pop(token, None)
+            since = self._open.pop(token, None)
+            # past max_request_secs it was treated as stuck and reported no more; its end is not reported either
+            if since is not None and self.interval <= now - since < self.max_request_secs:
+                self._finish_pending = True
+        self._offer_finish()
 
     def tick(self) -> None:
-        """Report again while a request is open and younger than max_request_secs."""
+        """Report again while a request is open and younger than max_request_secs, or a long request's finish."""
         now = self._clock()
         with self._lock:
             live = any(now - since < self.max_request_secs for since in self._open.values())
         if live:
             self._offer()
+        self._offer_finish()
+
+    def _offer_finish(self) -> None:
+        with self._lock:
+            pending = self._finish_pending
+        if pending and self._offer():
+            with self._lock:
+                self._finish_pending = False
 
     def drain(self) -> None:
         """Send the pending report, if any, on the caller's thread (``start=False``)."""
@@ -88,16 +108,18 @@ class ActivityReporter:
             return
         self._send()
 
-    def _offer(self) -> None:
+    def _offer(self) -> bool:
+        """Offer one report; False when the interval since the last offer has not passed."""
         now = self._clock()
         with self._lock:
             if now - self._last_offer < self.interval:
-                return
+                return False
             self._last_offer = now
         try:
             self._queue.put_nowait(None)
         except queue.Full:
             self.dropped += 1
+        return True
 
     def _send(self) -> None:
         try:
@@ -121,13 +143,21 @@ class ActivityReporter:
 
 
 class ActivityMiddleware:
-    """Pure ASGI: an HTTP request outside ``probe_paths`` is reported as activity while it runs."""
+    """Pure ASGI: an HTTP request outside ``probe_paths`` is reported as activity while it runs. With ``port`` set
+    (the manifest port), a request served on any other bound port is not reported: that process is not the managed
+    instance."""
 
-    def __init__(self, app, reporter: ActivityReporter, probe_paths: frozenset[str]) -> None:
-        self.app, self.reporter, self.probe_paths = app, reporter, probe_paths
+    def __init__(self, app, reporter: ActivityReporter, probe_paths: frozenset[str], port: int | None = None) -> None:
+        self.app, self.reporter, self.probe_paths, self.port = app, reporter, probe_paths, port
+
+    def _other_instance(self, scope) -> bool:
+        if self.port is None:
+            return False
+        server = scope.get("server")
+        return not server or server[1] != self.port
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope.get("path") in self.probe_paths:
+        if scope["type"] != "http" or scope.get("path") in self.probe_paths or self._other_instance(scope):
             await self.app(scope, receive, send)
             return
         token = self.reporter.request_started()
@@ -144,6 +174,23 @@ def installed_reporter() -> ActivityReporter | None:
     return _INSTALLED.get("reporter")
 
 
+def _app_classes(base: type) -> list[type]:
+    """``base`` and every subclass that defines its own ``build_middleware_stack``. FastAPI does (it does not call
+    Starlette's), so patching Starlette alone never wrapped a FastAPI app (2026-11-30: no FastAPI service had
+    self-reported since 2026-11-28)."""
+    try:
+        import fastapi  # noqa: F401  — imported so FastAPI is among the subclasses even when the service imports it later
+    except ImportError:
+        pass
+    found, stack = [base], list(base.__subclasses__())
+    while stack:
+        cls = stack.pop()
+        if "build_middleware_stack" in cls.__dict__:
+            found.append(cls)
+        stack.extend(cls.__subclasses__())
+    return found
+
+
 def install_server_side(service: str, manifest_services: dict, report: Callable[[str], None] | None = None) -> None:
     """Wrap every Starlette/FastAPI app's middleware stack (built at its first request, so the app may be created after
     this call) in ``ActivityMiddleware`` for ``service``. Idempotent; ``uninstall_server_side`` restores."""
@@ -157,16 +204,21 @@ def install_server_side(service: str, manifest_services: dict, report: Callable[
     probes = frozenset(p for p in (cfg.get("health_path", "/health"), cfg.get("ready_path"), METRICS_PATH) if p)
     reporter = ActivityReporter(service, post=report,
                                 max_request_secs=float(cfg.get("max_request_secs", DEFAULT_MAX_REQUEST_SECS)))
-    original = Starlette.build_middleware_stack
+    port = int(cfg["port"]) if "port" in cfg else None
+    originals = {cls: cls.__dict__["build_middleware_stack"] for cls in _app_classes(Starlette)}
 
-    def build_middleware_stack(self):
-        return ActivityMiddleware(original(self), reporter, probes)
+    def wrap(original):
+        def build_middleware_stack(self):
+            return ActivityMiddleware(original(self), reporter, probes, port)
+        return build_middleware_stack
 
-    Starlette.build_middleware_stack = build_middleware_stack
-    _INSTALLED.update(reporter=reporter, original=original, cls=Starlette)
+    for cls, original in originals.items():
+        cls.build_middleware_stack = wrap(original)
+    _INSTALLED.update(reporter=reporter, originals=originals)
 
 
 def uninstall_server_side() -> None:
     if _INSTALLED:
-        _INSTALLED["cls"].build_middleware_stack = _INSTALLED["original"]
+        for cls, original in _INSTALLED["originals"].items():
+            cls.build_middleware_stack = original
         _INSTALLED.clear()
